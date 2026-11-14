@@ -197,7 +197,101 @@ export async function refreshSignerStatus(userId: string): Promise<SignerState> 
   return { status: "approved", username };
 }
 
-/** Post a cast using the approved signer. */
+// Farcaster caps a cast at 320 bytes (UTF-8), so a longer post is threaded.
+const CAST_LIMIT = 320;
+
+/**
+ * Splits text into cast-sized chunks, measured in UTF-8 bytes (Farcaster's unit,
+ * not characters). Breaks on paragraph, then word boundaries; a single overlong
+ * token is hard-split on character boundaries so a chunk never exceeds the byte
+ * budget and a multi-byte character is never cut in half.
+ */
+export function splitCast(text: string, limit = CAST_LIMIT): string[] {
+  const bytes = (s: string) => Buffer.byteLength(s, "utf8");
+  const trimmed = text.trim();
+  if (bytes(trimmed) <= limit) return [trimmed];
+
+  const pieces: string[] = [];
+  let current = "";
+  const flush = () => {
+    if (current) pieces.push(current);
+    current = "";
+  };
+  const hardSplit = (token: string) => {
+    let chunk = "";
+    for (const ch of token) {
+      if (bytes(chunk + ch) > limit) {
+        if (chunk) pieces.push(chunk);
+        chunk = ch;
+      } else {
+        chunk += ch;
+      }
+    }
+    current = chunk;
+  };
+
+  for (const rawLine of trimmed.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (current && bytes(current + "\n") <= limit) current += "\n";
+      continue;
+    }
+    for (const word of line.split(/\s+/)) {
+      if (!current) {
+        if (bytes(word) <= limit) current = word;
+        else hardSplit(word);
+        continue;
+      }
+      if (bytes(current + " " + word) <= limit) {
+        current += " " + word;
+      } else {
+        flush();
+        if (bytes(word) <= limit) current = word;
+        else hardSplit(word);
+      }
+    }
+    flush();
+  }
+  flush();
+  return pieces.filter(Boolean);
+}
+
+/** Posts one cast, optionally as a reply to `parent`, and returns its hash. */
+async function postCast(
+  signerUuid: string,
+  text: string,
+  parent?: string,
+  embeds?: { url: string }[],
+): Promise<string> {
+  const res = await fetch(`${apiBase()}/farcaster/cast`, {
+    method: "POST",
+    headers: neynarHeaders(),
+    body: JSON.stringify({
+      signer_uuid: signerUuid,
+      text,
+      ...(parent ? { parent } : {}),
+      ...(embeds?.length ? { embeds } : {}),
+    }),
+  });
+  const body = (await res.json().catch(() => null)) as {
+    cast?: { hash?: string };
+    message?: string;
+    detail?: string;
+  } | null;
+  if (!res.ok)
+    throw new Error(
+      `Farcaster error ${res.status}: ${body?.message ?? body?.detail ?? "unknown"}`,
+    );
+  const hash = body?.cast?.hash;
+  if (!hash) throw new Error("Farcaster accepted the cast but returned no hash");
+  return hash;
+}
+
+/**
+ * Post to Farcaster with the approved signer. A cast that fits in 320 bytes
+ * posts as one; a longer one is threaded as a reply chain. Embeds (images) ride
+ * on the first cast only, and the returned url points at the thread's root.
+ */
 export async function postToFarcaster(
   userId: string,
   text: string,
@@ -217,27 +311,31 @@ export async function postToFarcaster(
     .map((i) => ({ url: i.url }))
     .filter((e) => Buffer.byteLength(e.url, "utf8") <= 256);
 
-  const res = await fetch(`${apiBase()}/farcaster/cast`, {
-    method: "POST",
-    headers: neynarHeaders(),
-    body: JSON.stringify({
-      signer_uuid: auth.signerUuid,
-      text,
-      ...(embeds.length ? { embeds } : {}),
-    }),
-  });
-  const body = (await res.json().catch(() => null)) as {
-    cast?: { hash?: string };
-    message?: string;
-    detail?: string;
-  } | null;
-  if (!res.ok)
-    throw new Error(
-      `Farcaster error ${res.status}: ${body?.message ?? body?.detail ?? "unknown"}`,
-    );
-  const hash = body?.cast?.hash;
-  if (!hash)
-    throw new Error("Farcaster accepted the cast but returned no hash");
-  const shortHash = hash.slice(0, 10);
-  return { id: hash, url: `https://warpcast.com/${auth.username}/${shortHash}` };
+  const parts = splitCast(text);
+  let rootHash: string | undefined;
+  let lastHash: string | undefined;
+  for (const [i, part] of parts.entries()) {
+    try {
+      const hash = await postCast(
+        auth.signerUuid,
+        part,
+        lastHash,
+        i === 0 ? embeds : undefined,
+      );
+      rootHash ??= hash;
+      lastHash = hash;
+    } catch (e) {
+      // A thread that stalls partway is worse than a clean failure, so report
+      // how far it got rather than hiding the state.
+      const msg = e instanceof Error ? e.message : "cast failed";
+      if (i === 0) throw e;
+      throw new Error(`${msg} — posted ${i} of ${parts.length} casts of the thread`);
+    }
+  }
+
+  const shortHash = (rootHash ?? "").slice(0, 10);
+  return {
+    id: rootHash,
+    url: `https://warpcast.com/${auth.username}/${shortHash}`,
+  };
 }

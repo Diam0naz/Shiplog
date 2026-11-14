@@ -531,40 +531,55 @@ pub fn commit_row(hash: &str, subject: &str) {
 
 // ─── draft card ─────────────────────────────────────────────────────────────
 
-/// Renders a draft in a bordered card with a live character budget.
+/// Renders one platform's draft in a bordered card with a live budget. Each
+/// platform measures its own way: LinkedIn and X count characters, Farcaster
+/// counts UTF-8 bytes (its cast unit). When `over_threads` is true, exceeding
+/// the limit is informational — the post threads — rather than an error.
 ///
 /// ```text
-/// ┌─ Draft ──────────────────────── 133 / 280 ─┐
-/// │                                            │
-/// │  Voice samples are in. shiplog now learns  │
-/// │  your tone from a few of your past posts.  │
-/// │                                            │
-/// └────────────────────────────────────────────┘
+/// ┌─ LinkedIn ─────────────────────── 612 / 3000 ─┐
+/// │                                               │
+/// │  Shipped per-platform posts. shiplog now      │
+/// │  writes a tailored update for each network…   │
+/// │                                               │
+/// └───────────────────────────────────────────────┘
 /// ```
-pub fn draft_card(text: &str) {
+pub fn platform_card(
+    title: &str,
+    text: &str,
+    limit: usize,
+    by_bytes: bool,
+    over_threads: bool,
+) {
     let w = term_width();
-    let count = text.chars().count();
-    let limit = 280usize;
+    // Farcaster's limit is in bytes; `str::len()` is the UTF-8 byte length.
+    let count = if by_bytes { text.len() } else { text.chars().count() };
+    let unit = if by_bytes { "b" } else { "" };
 
-    // Over 280 is no longer an error: X threads it, LinkedIn/Farcaster keep it
-    // whole — so the over-limit state is informational (cyan), not alarming red.
     let count_text = if count > limit {
-        format!("{count} · threads")
+        if over_threads {
+            format!("{count}{unit} · threads")
+        } else {
+            format!("{count}{unit} · over {limit}")
+        }
     } else {
-        format!("{count} / {limit}")
+        format!("{count}{unit} / {limit}")
     };
     let count_coloured = if count > limit {
-        count_text.bright_cyan().bold().to_string()
+        if over_threads {
+            count_text.bright_cyan().bold().to_string()
+        } else {
+            count_text.bright_red().bold().to_string()
+        }
     } else if count > limit * 8 / 10 {
         count_text.bright_yellow().bold().to_string()
     } else {
         count_text.bright_green().bold().to_string()
     };
 
-    // ┌─ Draft ... 133 / 280 ─┐  — plain lengths drive the dash count so the
+    // ┌─ LinkedIn ... 612 / 3000 ─┐  — plain lengths drive the dash count so the
     // right border always lands on column `w`.
     let lead = "┌─ ";
-    let title = "Draft";
     let tail_plain = 1 + count_text.chars().count() + 3; // " " + count + " ─┐"
     let dashes = w
         .saturating_sub(lead.chars().count() + title.chars().count() + 1 + tail_plain);

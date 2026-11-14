@@ -389,9 +389,65 @@ fn latest_release(repo: &Repository) -> Option<(String, Oid, Option<Oid>)> {
     Some((latest.0, latest.1, prev))
 }
 
+/// One draft per platform. The server tailors each to its platform; the CLI
+/// lets you edit any of them before posting.
+#[derive(Deserialize, Default, Clone)]
+struct Drafts {
+    #[serde(default)]
+    linkedin: String,
+    #[serde(default)]
+    x: String,
+    #[serde(default)]
+    farcaster: String,
+}
+
+impl Drafts {
+    fn get(&self, p: Platform) -> &str {
+        match p {
+            Platform::LinkedIn => &self.linkedin,
+            Platform::X => &self.x,
+            Platform::Farcaster => &self.farcaster,
+        }
+    }
+
+    fn set(&mut self, p: Platform, text: String) {
+        match p {
+            Platform::LinkedIn => self.linkedin = text,
+            Platform::X => self.x = text,
+            Platform::Farcaster => self.farcaster = text,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.linkedin.trim().is_empty()
+            && self.x.trim().is_empty()
+            && self.farcaster.trim().is_empty()
+    }
+}
+
 #[derive(Deserialize)]
 struct DraftResp {
-    draft: String,
+    #[serde(default)]
+    drafts: Option<Drafts>,
+    /// Back-compat: an older server returns a single `draft` string.
+    #[serde(default)]
+    draft: Option<String>,
+}
+
+impl DraftResp {
+    /// Normalises either shape into per-platform drafts. An old single-string
+    /// reply is used as the starting point for all three.
+    fn into_drafts(self) -> Drafts {
+        if let Some(d) = self.drafts {
+            return d;
+        }
+        let base = self.draft.unwrap_or_default();
+        Drafts {
+            linkedin: base.clone(),
+            x: base.clone(),
+            farcaster: base,
+        }
+    }
 }
 
 /// A publishing target. Wire names match the web API's `targets` values.
@@ -416,6 +472,17 @@ impl Platform {
             Platform::LinkedIn => "LinkedIn",
             Platform::X => "X",
             Platform::Farcaster => "Farcaster",
+        }
+    }
+
+    /// The draft budget shown on each platform's card:
+    /// `(limit, by_bytes, over_threads)`. LinkedIn carries a long writeup; X
+    /// threads over 280 chars; Farcaster threads over 320 UTF-8 bytes.
+    fn budget(self) -> (usize, bool, bool) {
+        match self {
+            Platform::LinkedIn => (3000, false, false),
+            Platform::X => (280, false, true),
+            Platform::Farcaster => (320, true, true),
         }
     }
 
@@ -728,7 +795,18 @@ pub async fn run(
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         bail!("session expired — run `shiplog login` again");
     }
-    let mut draft = resp.error_for_status()?.json::<DraftResp>().await?.draft;
+    let mut drafts = resp.error_for_status()?.json::<DraftResp>().await?.into_drafts();
+    if drafts.is_empty() {
+        bail!("the server returned an empty draft");
+    }
+
+    // Which platforms the review screen shows and lets you edit. A `--to` list
+    // narrows it; otherwise all three are shown. (Final target selection, with
+    // the live connection check, still happens at post time.)
+    let visible: Vec<Platform> = match to.as_deref().map(parse_targets) {
+        Some(Ok(t)) => t,
+        _ => ALL.to_vec(),
+    };
 
     // Pick snippet for potential card
     let snippet = pick_snippet(&repo, &oids);
@@ -747,21 +825,21 @@ pub async fn run(
 
     // Plain labels without emoji so the match is never fragile.
     const OPT_POST: &str = "Post";
-    const OPT_EDIT: &str = "Edit";
     const OPT_SKIP: &str = "Skip";
     const OPT_CARD_ADD: &str = "Add code card";
     const OPT_CARD_REMOVE: &str = "Remove code card";
+    let edit_label = |p: Platform| format!("Edit {}", p.label());
 
     loop {
         ui::blank();
-        ui::draft_card(&draft);
-
-        if draft.chars().count() > 280 {
-            // ~272 chars of room per tweet once the (i/n) counter is added.
-            let parts = draft.chars().count().div_ceil(272);
-            ui::info(&format!(
-                "Over 280 — posts as a ~{parts}-tweet thread on X; one post on LinkedIn/Farcaster."
-            ));
+        // One card per platform, each with its own live budget. LinkedIn carries
+        // the detailed writeup; X and Farcaster show their own tighter drafts.
+        for (i, p) in visible.iter().enumerate() {
+            if i > 0 {
+                ui::blank();
+            }
+            let (limit, by_bytes, over_threads) = p.budget();
+            ui::platform_card(p.label(), drafts.get(*p), limit, by_bytes, over_threads);
         }
 
         let attached = local_images.len() + usize::from(card.is_some());
@@ -769,21 +847,23 @@ pub async fn run(
             ui::info(&format!("{attached} image(s) attached"));
         }
 
-        let mut options = vec![OPT_POST];
+        let mut options: Vec<String> = vec![OPT_POST.to_string()];
         if card.is_some() {
-            options.push(OPT_CARD_REMOVE);
+            options.push(OPT_CARD_REMOVE.to_string());
         } else if snippet.is_some() {
-            options.push(OPT_CARD_ADD);
+            options.push(OPT_CARD_ADD.to_string());
         }
-        options.push(OPT_EDIT);
-        options.push(OPT_SKIP);
+        for p in &visible {
+            options.push(edit_label(*p));
+        }
+        options.push(OPT_SKIP.to_string());
 
         let choice = inquire::Select::new("What now?", options)
             .with_help_message("↑ ↓ to move · enter to select")
             .with_render_config(ui::render_config())
             .prompt()?;
 
-        match choice {
+        match choice.as_str() {
             OPT_POST => {
                 let connected = fetch_connections(&client, &base, &token).await;
                 let targets = choose_targets(to.as_deref(), connected.as_deref(), &base)?;
@@ -798,7 +878,17 @@ pub async fn run(
                 ui::blank();
                 ui::step("Posting…");
 
-                let mut body = serde_json::json!({ "text": draft });
+                // Send every platform's draft; the server publishes each target
+                // its own text. `text` is a safe default for any platform not in
+                // the map (and for older servers).
+                let mut body = serde_json::json!({
+                    "text": drafts.x.clone(),
+                    "texts": {
+                        "linkedin": drafts.linkedin.clone(),
+                        "x": drafts.x.clone(),
+                        "farcaster": drafts.farcaster.clone(),
+                    },
+                });
                 if let Some(t) = &targets {
                     let wire: Vec<&str> = t.iter().map(|p| p.wire()).collect();
                     body["targets"] = serde_json::json!(wire);
@@ -869,14 +959,6 @@ pub async fn run(
                 crate::status::show_after_post(&client, &base, &token).await;
                 return Ok(());
             }
-            OPT_EDIT => {
-                draft = inquire::Editor::new("Edit draft")
-                    .with_predefined_text(&draft)
-                    .with_render_config(ui::render_config())
-                    .prompt()?;
-                // Ground the hand-edited draft against the commits.
-                review_edit(&client, &base, &token, &draft, &commits).await;
-            }
             OPT_CARD_ADD => {
                 if local_images.len() >= MAX_IMAGES {
                     ui::warn("Already at the image limit.");
@@ -887,10 +969,24 @@ pub async fn run(
                 }
             }
             OPT_CARD_REMOVE => card = None,
-            _ => {
-                // OPT_SKIP or anything unexpected
+            OPT_SKIP => {
                 ui::warn("Skipped — nothing was posted.");
                 return Ok(());
+            }
+            other => {
+                // One of the "Edit <platform>" options.
+                if let Some(p) = visible.iter().copied().find(|p| other == edit_label(*p).as_str()) {
+                    let edited = inquire::Editor::new(&format!("Edit {} draft", p.label()))
+                        .with_predefined_text(drafts.get(p))
+                        .with_render_config(ui::render_config())
+                        .prompt()?;
+                    drafts.set(p, edited);
+                    // Ground the hand-edited draft against the commits.
+                    review_edit(&client, &base, &token, drafts.get(p), &commits).await;
+                } else {
+                    ui::warn("Skipped — nothing was posted.");
+                    return Ok(());
+                }
             }
         }
     }

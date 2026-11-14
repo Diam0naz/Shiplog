@@ -46,11 +46,42 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
 
   const body = await req.json();
-  const { text, targets } = body as { text?: unknown; targets?: unknown };
+  const { text, texts, targets } = body as {
+    text?: unknown;
+    texts?: unknown;
+    targets?: unknown;
+  };
 
-  if (typeof text !== "string" || !text.trim()) {
-    return NextResponse.json({ error: "empty post" }, { status: 400 });
+  // `text` is the shared default, used for any platform without its own copy.
+  // It is optional now that posts can be fully per-platform, but when present it
+  // must be a string.
+  if (text !== undefined && typeof text !== "string") {
+    return NextResponse.json({ error: "invalid text" }, { status: 400 });
   }
+  const base = typeof text === "string" ? text : undefined;
+
+  // Per-platform overrides: { linkedin?, x?, farcaster? }, each a string. This
+  // is what lets LinkedIn carry a detailed writeup while X stays tight.
+  const perPlatform: Partial<Record<Platform, string>> = {};
+  if (texts !== undefined && texts !== null) {
+    if (typeof texts !== "object" || Array.isArray(texts)) {
+      return NextResponse.json({ error: "invalid texts" }, { status: 400 });
+    }
+    for (const [k, v] of Object.entries(texts as Record<string, unknown>)) {
+      if (!isPlatform(k)) continue;
+      if (typeof v !== "string") {
+        return NextResponse.json(
+          { error: `invalid text for ${k}` },
+          { status: 400 },
+        );
+      }
+      perPlatform[k] = v;
+    }
+  }
+
+  // The text a given platform publishes: its own override, else the shared one.
+  const contentFor = (p: Platform) =>
+    (perPlatform[p]?.trim() || base?.trim() || "");
 
   const images = parseImages(
     (body as { images?: unknown }).images,
@@ -73,11 +104,28 @@ export async function POST(req: Request) {
     ? ([...new Set(targets as Platform[])] as Platform[])
     : PLATFORMS;
 
-  // X threads anything over 280 characters (see lib/x.ts), so only a runaway
-  // draft is rejected — a sanity cap, not the per-tweet limit.
-  if (text.length > 10_000) {
+  // Every chosen platform needs some text — its own override or the shared
+  // default. An implicit "post everywhere" that reaches an unconnected platform
+  // is still fine: it's skipped in the loop below.
+  const missing = chosen.filter((p) => !contentFor(p));
+  if (missing.length > 0) {
     return NextResponse.json(
-      { error: `post is ${text.length} characters; keep it under 10,000` },
+      {
+        error: `no text to post for ${missing
+          .map((p) => PLATFORM_LABELS[p])
+          .join(", ")}`,
+      },
+      { status: 400 },
+    );
+  }
+
+  // X threads anything over 280 characters (see lib/x.ts) and Farcaster threads
+  // over 320 bytes, so only a runaway draft is rejected — a sanity cap, not the
+  // per-post limit.
+  const runaway = chosen.find((p) => contentFor(p).length > 10_000);
+  if (runaway) {
+    return NextResponse.json(
+      { error: `${PLATFORM_LABELS[runaway]} post is over 10,000 characters` },
       { status: 400 },
     );
   }
@@ -87,7 +135,7 @@ export async function POST(req: Request) {
 
   for (const platform of chosen) {
     try {
-      const out = await PUBLISHERS[platform](user.id, text, images);
+      const out = await PUBLISHERS[platform](user.id, contentFor(platform), images);
       results.push({ platform, ok: true, id: out.id, url: out.url });
     } catch (e) {
       const message = e instanceof Error ? e.message : "post failed";
